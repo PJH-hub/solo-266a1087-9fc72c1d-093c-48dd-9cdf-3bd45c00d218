@@ -13,7 +13,12 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 from .config import Config
-from .core import ErasureService, NoDataError, RestrictedError
+from .core import (
+    ErasureService,
+    NoDataError,
+    QuotaExceededError,
+    RestrictedError,
+)
 from .schemas import ErasureRequest
 from .storage import SCHEMA
 
@@ -123,7 +128,20 @@ def create_app(config: Config | None = None) -> FastAPI:
     def upload(date: str, file: UploadFile = File(...)):
         date = validate_date(date)
         table, received, invalid = parse_csv(file.file.read())
-        result = service.upload(date, table)
+        try:
+            result = service.upload(date, table)
+        except QuotaExceededError as exc:
+            return JSONResponse(
+                {
+                    "error": "daily_quota_exceeded",
+                    "detail": str(exc),
+                    "date": date,
+                    "limit_bytes": exc.limit,
+                    "used_bytes": exc.used,
+                    "requested_bytes": exc.requested,
+                },
+                status_code=413,
+            )
         return {"date": date, "received": received, "invalid": invalid, **result}
 
     # ------------------------------------------------------------ download
@@ -144,6 +162,39 @@ def create_app(config: Config | None = None) -> FastAPI:
             }
             for r in rows
         ]
+
+    # --------------------------------------------------------------- quota
+
+    @app.get("/usage", summary="Byte usage of every date in the lake")
+    def usage_all(date: str | None = None):
+        if date is not None:
+            return service.day_usage(validate_date(date))
+        return service.usage_all()
+
+    @app.get("/usage/{date}", summary="Byte usage of one date (active + retired)")
+    def usage(date: str):
+        date = validate_date(date)
+        return service.day_usage(date)
+
+    @app.get(
+        "/dates/{date}/usage",
+        summary="Byte usage of one date (active + retired)",
+        include_in_schema=False,
+    )
+    def date_usage(date: str):
+        date = validate_date(date)
+        return service.day_usage(date)
+
+    @app.get("/quota", include_in_schema=False)
+    def quota_all(date: str | None = None):
+        if date is not None:
+            return service.day_usage(validate_date(date))
+        return service.usage_all()
+
+    @app.get("/quota/{date}", include_in_schema=False)
+    def quota(date: str):
+        date = validate_date(date)
+        return service.day_usage(date)
 
     @app.get("/dates/{date}/download", summary="Download one day as CSV or Parquet")
     def download(date: str, format: str = Query("csv", pattern="^(csv|parquet)$")):

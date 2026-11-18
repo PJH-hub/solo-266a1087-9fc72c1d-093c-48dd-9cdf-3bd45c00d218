@@ -8,6 +8,9 @@ services:
       DATA_DIR: /data/files
       STATE_DIR: /data/state
       ERASURE_RETRY_DELAY: "5"
+      # per-day Parquet byte budget; accepts plain bytes or units (10MB, 1GiB).
+      # Leave unset (or empty) to keep uploads unlimited.
+      DAILY_BYTE_LIMIT: ${DAILY_BYTE_LIMIT:-}
     volumes:
       - clicklake-data:/data
     restart: unless-stopped

@@ -33,6 +33,20 @@ class NoDataError(Exception):
         super().__init__(f"no data for date {date}")
 
 
+class QuotaExceededError(Exception):
+    """An upload would push the date past its configured byte budget."""
+
+    def __init__(self, date: str, limit: int, used: int, requested: int):
+        self.date = date
+        self.limit = limit
+        self.used = used
+        self.requested = requested
+        super().__init__(
+            f"upload for {date} would exceed the daily byte limit"
+            f" ({used} of {limit} bytes used, {requested} bytes requested)"
+        )
+
+
 class ErasureService:
     """Core of the click lake: ingest, download and GDPR-style erasure.
 
@@ -83,14 +97,77 @@ class ErasureService:
         """Crash recovery: drop tmp files, finish pending deletions and remove
         orphaned part files that were never committed to the state DB."""
         storage.cleanup_tmp_files(self.config.data_dir)
+        # reservations live only while a process is committing an upload
+        self.store.clear_reservations()
         for row in self.store.files_with_status("obsolete", "deleted"):
-            storage.delete_file(self.config.data_dir, row["path"])
-            self.store.mark_file_deleted(row["file_id"])
+            try:
+                removed = storage.delete_file(self.config.data_dir, row["path"])
+            except OSError as exc:  # pragma: no cover - defensive
+                log.warning("could not delete retired file %s: %s", row["path"], exc)
+                removed = False
+            if removed:
+                self.store.mark_file_deleted(row["file_id"])
+            elif row["status"] == "deleted":
+                # a deletion recorded by an older process never happened: put
+                # the file back into the retired bucket so its bytes stay
+                # charged until it is really removed.
+                self.store.mark_file_obsolete(row["file_id"])
         known = self.store.all_known_paths()
         for rel in storage.list_part_files(self.config.data_dir):
             if rel not in known:
                 log.warning("removing orphaned parquet file %s", rel)
-                storage.delete_file(self.config.data_dir, rel)
+                try:
+                    storage.delete_file(self.config.data_dir, rel)
+                except OSError as exc:  # pragma: no cover - defensive
+                    log.warning("could not remove orphaned file %s: %s", rel, exc)
+        # sizes are what the per-day budget is measured in; take them from the
+        # disk so usage always matches the files that actually exist.
+        for row in self.store.files_with_status("active", "obsolete"):
+            try:
+                size = storage.file_size(self.config.data_dir, row["path"])
+            except FileNotFoundError:
+                # registered but not on disk: it occupies no space, so it must
+                # not keep charging the day.  The row is kept so the loss is
+                # visible instead of silently rewriting history.
+                log.warning("registered parquet file %s is missing", row["path"])
+                size = 0
+            if size != row["size_bytes"]:
+                self.store.set_file_size(row["file_id"], size)
+
+    def day_usage(self, date: str) -> dict:
+        """Bytes currently charged to a date.
+
+        Usage includes active files and retired files whose physical deletion
+        has not happened yet; a retired file frees its bytes only once it is
+        really gone from disk.  The date lock keeps the reading consistent with
+        an erasure rewrite that is retiring files at the same moment.
+        """
+        with self.date_lock(date):
+            usage = self.store.day_usage(date)
+            reserved = self.store.reserved_bytes(date)
+        limit = self.config.daily_limit
+        usage.update(
+            {
+                "date": date,
+                "limit_bytes": limit,
+                "reserved_bytes": reserved,
+                "available_bytes": (
+                    None if limit is None else max(0, limit - usage["used_bytes"] - reserved)
+                ),
+            }
+        )
+        return usage
+
+    def usage(self, date: str) -> dict:
+        """Backwards-compatible alias for :meth:`day_usage`."""
+        return self.day_usage(date)
+
+    def usage_all(self) -> list[dict]:
+        return [self.day_usage(date) for date in self.store.usage_dates()]
+
+    def all_usage(self) -> list[dict]:
+        """Backwards-compatible alias for :meth:`usage_all`."""
+        return self.usage_all()
 
     def date_lock(self, date: str) -> threading.RLock:
         with self._date_locks_guard:
@@ -104,6 +181,12 @@ class ErasureService:
         Rows belonging to blocked users are dropped at commit time, so even an
         upload that started before an erasure request was accepted can never
         write that user's data back.
+
+        When a per-day byte limit is configured the upload is admitted only if
+        the *actual* size of the new Parquet file fits next to everything the
+        day already holds (active and retired files alike).  The budget check,
+        the reservation, the write and the registration are serialized, and a
+        rejected batch leaves neither a part file nor a state record behind.
         """
         with self.commit_lock:
             if self.hooks.before_write is not None:
@@ -123,16 +206,59 @@ class ErasureService:
             blocked = received - filtered.num_rows
             file_id = None
             if filtered.num_rows:
-                file_id, rel_path = storage.write_table_atomic(
-                    self.config.data_dir, date, filtered
-                )
-                users = set(filtered.column("user_id").to_pylist())
-                self.store.record_upload(file_id, date, rel_path, filtered.num_rows, users)
+                file_id, _size_bytes = self._commit_part(date, filtered)
             return {
                 "blocked": blocked,
                 "stored": filtered.num_rows,
                 "file_id": file_id,
             }
+
+    def _commit_part(self, date: str, table: pa.Table) -> tuple[str, int]:
+        """Write and register one part file, enforcing the day's byte budget.
+
+        The Parquet payload is built in memory first so its exact size is known
+        before anything touches the data directory or the state DB.  Ordering:
+
+        1. reserve the payload size atomically (rejects the batch if it does
+           not fit; no file and no state row exist yet),
+        2. write the file,
+        3. register it and drop the reservation in one transaction.
+
+        Any failure after the reservation releases it and removes the file, so
+        a failed upload is indistinguishable from one that never ran.
+        """
+        payload = storage.table_bytes(table)
+        limit = self.config.daily_limit
+        reservation_id = None
+        if limit is not None:
+            reservation_id = self.store.reserve_quota(date, len(payload), limit)
+            if reservation_id is None:
+                usage = self.store.day_usage(date)
+                used = usage["used_bytes"] + self.store.reserved_bytes(date)
+                raise QuotaExceededError(date, limit, used, len(payload))
+        rel_path = None
+        try:
+            file_id, rel_path = storage.write_table_atomic(
+                self.config.data_dir, date, table, payload=payload
+            )
+            size_bytes = storage.file_size(self.config.data_dir, rel_path)
+            users = set(table.column("user_id").to_pylist())
+            self.store.record_upload(
+                file_id,
+                date,
+                rel_path,
+                table.num_rows,
+                users,
+                size_bytes,
+                reservation_id,
+            )
+        except BaseException:
+            if rel_path is not None:
+                storage.delete_file(self.config.data_dir, rel_path)
+            if reservation_id is not None:
+                self.store.release_reservation(reservation_id)
+            raise
+        return file_id, size_bytes
 
     # ------------------------------------------------------------ downloads
 
@@ -195,13 +321,23 @@ class ErasureService:
         file. Other users' records are preserved."""
         user_id = task["user_id"]
         info = self.store.get_file(file_id)
-        if info is None or info["status"] != "active":
+        if info is None or info["status"] == "deleted":
+            self.store.mark_file_done(task["task_id"], file_id)
+            return
+        if info["status"] == "obsolete":
+            # a previous attempt rewrote this file but its physical deletion
+            # did not finish: retry it and release its bytes.
+            self._retire_file(file_id, info["path"])
             self.store.mark_file_done(task["task_id"], file_id)
             return
         date = info["date"]
         with self.date_lock(date):
             info = self.store.get_file(file_id)
-            if info is None or info["status"] != "active":
+            if info is None or info["status"] == "deleted":
+                self.store.mark_file_done(task["task_id"], file_id)
+                return
+            if info["status"] == "obsolete":
+                self._retire_file(file_id, info["path"])
                 self.store.mark_file_done(task["task_id"], file_id)
                 return
             ids = storage.read_table(
@@ -216,14 +352,50 @@ class ErasureService:
                 # the file held only erased rows: drop it entirely
                 self.store.record_delete_only(task["task_id"], file_id)
             else:
+                # Rewrites during erasure are never refused by the byte budget:
+                # the rewritten file only ever shrinks, and refusing it would
+                # leave erased data on disk forever.
+                payload = storage.table_bytes(kept)
                 new_id, rel_path = storage.write_table_atomic(
-                    self.config.data_dir, date, kept
+                    self.config.data_dir, date, kept, payload=payload
                 )
-                self.store.record_rewrite(
-                    task["task_id"], file_id, new_id, date, rel_path, kept.num_rows
-                )
-            storage.delete_file(self.config.data_dir, info["path"])
-            self.store.mark_file_deleted(file_id)
+                try:
+                    size_bytes = storage.file_size(self.config.data_dir, rel_path)
+                    self.store.record_rewrite(
+                        task["task_id"],
+                        file_id,
+                        new_id,
+                        date,
+                        rel_path,
+                        kept.num_rows,
+                        size_bytes,
+                    )
+                except BaseException:
+                    storage.delete_file(self.config.data_dir, rel_path)
+                    raise
+            # the old file keeps counting towards the day's usage until it is
+            # really gone; only then is its deletion recorded.
+            try:
+                self._retire_file(file_id, info["path"])
+            except BaseException:
+                # make sure a retry revisits this file even though the
+                # rewrite step already marked it done
+                self.store.reopen_file(task["task_id"], file_id)
+                raise
+
+    def _retire_file(self, file_id: str, rel_path: str) -> None:
+        """Delete a retired part file and record the deletion.
+
+        Raises if the file could not be removed, so the erasure task is retried
+        instead of silently keeping bytes charged to the day.
+        """
+        try:
+            removed = storage.delete_file(self.config.data_dir, rel_path)
+        except OSError:
+            removed = False
+        if not removed:
+            raise OSError(f"could not delete retired parquet file {rel_path}")
+        self.store.mark_file_deleted(file_id)
 
     def verify_clean(self, task) -> bool:
         """Final sweep: prove that no active file in the user's dates still
@@ -252,6 +424,24 @@ class ErasureService:
         log.info(
             "erasure task %s for user %r completed", task["task_id"], task["user_id"]
         )
+
+
+def delete_retired_files(service: ErasureService) -> int:
+    """Physically delete files retired by erasure rewrites and release the
+    bytes they occupied.  Safe to call repeatedly; also the recovery path for
+    deletions interrupted by a crash.  A file whose deletion fails stays
+    charged to the day and is retried on the next sweep."""
+    removed = 0
+    for row in service.store.files_with_status("obsolete"):
+        try:
+            gone = storage.delete_file(service.config.data_dir, row["path"])
+        except OSError as exc:  # pragma: no cover - defensive
+            log.warning("could not delete retired file %s: %s", row["path"], exc)
+            continue
+        if gone:
+            service.store.mark_file_deleted(row["file_id"])
+            removed += 1
+    return removed
 
 
 class ErasureWorker(threading.Thread):
